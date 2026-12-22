@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::iter::repeat_n;
 
-use eve_fit_os::calculate::item::{FighterAbility, ItemID};
-use eve_fit_os::calculate::{DamageProfile, calculate};
+use eve_fit_os::calculate::item::{
+    Attribute, EffectCategory, FighterAbility, Item, ItemID, Slot, SlotType,
+};
+use eve_fit_os::calculate::{DamageProfile, Ship, calculate};
 use eve_fit_os::fit::{
     FitContainer, ItemDrone, ItemFighter, ItemFit, ItemModule, ItemSlot, ItemSlotType,
     ItemState,
@@ -17,11 +19,21 @@ use eve_fit_os::validate::{
 const SHIP_RIFTER: i32 = 587; // 41 MW powergrid, 130 tf CPU, 400 calibration
 const SHIP_ARBITRATOR: i32 = 628; // 695 MW, 370 tf, 150 m3 drone bay, 50 Mbit/s bandwidth
 const SHIP_CARRIER: i32 = 23919; // 5 fighter tubes, 3 light / 0 support / 4 heavy slots
+const SHIP_APOSTLE: i32 = 37604; // Force Auxiliary with capacitor booster group limits
 const MODULE_HEAVY_LAUNCHER: i32 = 1877; // 77 MW, 39 tf
-const MODULE_PASSIVE: i32 = 2048; // online-only module (no capacitor need)
+const MODULE_PASSIVE: i32 = 2048; // online-only module (no capacitor need), maxGroupFitted = 1
+const MODULE_ACTIVE_LIMIT: i32 = 434; // group 46, maxGroupActive = 1
+const MODULE_COMMAND_BURST: i32 = 42526; // group 1770, maxGroupOnline/Active = 1
+const MODULE_CAPACITOR_BOOSTER: i32 = 41491; // group 76, base maxGroupOnline = 10
 const RIG_SMALL: i32 = 31788; // 50 calibration
 const DRONE_HOBGOBLIN: i32 = 2456; // 5 Mbit/s, 5 m3
 const FIGHTER_LIGHT: i32 = 40556; // group 1652 (light fighter)
+
+const GROUP_ACTIVE_LIMIT: i32 = 46;
+const GROUP_COMMAND_BURST: i32 = 1770;
+const GROUP_CAPACITOR_BOOSTER: i32 = 76;
+const ATTR_MAX_ONLINE: i32 = 978;
+const ATTR_MAX_FITTED: i32 = 1544;
 
 fn skills() -> HashMap<i32, u8> {
     let rdr = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/skills.json")).unwrap();
@@ -62,6 +74,20 @@ fn module(
     }
 }
 
+fn repeated_modules(
+    ship_type_id: i32,
+    type_id: i32,
+    slot_type: ItemSlotType,
+    state: ItemState,
+    count: usize,
+) -> ItemFit {
+    let mut fit = base_fit(ship_type_id);
+    fit.modules = (0..count)
+        .map(|index| module(type_id, slot_type, index as i32, state))
+        .collect();
+    fit
+}
+
 fn validate(fit: ItemFit) -> Vec<ValidationIssue> {
     let container = FitContainer::new(fit, skills(), Default::default());
     let info = info();
@@ -76,6 +102,30 @@ fn errors(issues: &[ValidationIssue]) -> Vec<&ValidationErrorKey> {
             ValidationIssueKind::Error(key) => Some(key),
             _ => None,
         })
+        .collect()
+}
+
+fn conflicts(
+    issues: &[ValidationIssue],
+) -> Vec<(ValidationSlotType, Option<i32>, i32)> {
+    issues
+        .iter()
+        .filter_map(|issue| match &issue.kind {
+            ValidationIssueKind::Error(ValidationErrorKey::ConflictItem {
+                group_id,
+            }) => Some((issue.slot_type, issue.index, *group_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn expected_conflicts(
+    slot_type: ValidationSlotType,
+    group_id: i32,
+    count: usize,
+) -> Vec<(ValidationSlotType, Option<i32>, i32)> {
+    (0..count)
+        .map(|index| (slot_type, Some(index as i32), group_id))
         .collect()
 }
 
@@ -336,6 +386,209 @@ fn test_validate_state_exceeds_max() {
                 )
         }),
         "expected StateExceedsMax(Active > Online) on low slot 0, got {issues:?}"
+    );
+}
+
+#[test]
+fn test_validate_fitted_group_limit() {
+    let single = validate(repeated_modules(
+        SHIP_ARBITRATOR,
+        MODULE_PASSIVE,
+        ItemSlotType::Low,
+        ItemState::Passive,
+        1,
+    ));
+    assert!(conflicts(&single).is_empty(), "got {single:?}");
+
+    let pair = validate(repeated_modules(
+        SHIP_ARBITRATOR,
+        MODULE_PASSIVE,
+        ItemSlotType::Low,
+        ItemState::Passive,
+        2,
+    ));
+    assert_eq!(
+        conflicts(&pair),
+        expected_conflicts(ValidationSlotType::Low, 60, 2),
+        "two fitted Damage Controls must conflict even while passive: {pair:?}"
+    );
+}
+
+#[test]
+fn test_validate_online_group_limit_covers_online_active_and_overload() {
+    let passive = validate(repeated_modules(
+        SHIP_ARBITRATOR,
+        MODULE_COMMAND_BURST,
+        ItemSlotType::High,
+        ItemState::Passive,
+        2,
+    ));
+    assert!(
+        conflicts(&passive).is_empty(),
+        "passive modules must not consume online group slots: {passive:?}"
+    );
+
+    for state in [ItemState::Online, ItemState::Active, ItemState::Overload] {
+        let issues = validate(repeated_modules(
+            SHIP_ARBITRATOR,
+            MODULE_COMMAND_BURST,
+            ItemSlotType::High,
+            state,
+            2,
+        ));
+        assert_eq!(
+            conflicts(&issues),
+            expected_conflicts(ValidationSlotType::High, GROUP_COMMAND_BURST, 2),
+            "state {state:?} must produce one deduplicated conflict per module: {issues:?}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_online_group_limit_uses_passive_group_members_for_minimum() {
+    let mut fit = base_fit(SHIP_ARBITRATOR);
+    for (index, state) in [ItemState::Passive, ItemState::Online, ItemState::Online]
+        .into_iter()
+        .enumerate()
+    {
+        fit.modules.push(module(
+            MODULE_COMMAND_BURST,
+            ItemSlotType::High,
+            index as i32,
+            state,
+        ));
+    }
+
+    let container = FitContainer::new(fit, skills(), Default::default());
+    let info = info();
+    let mut ship = Ship::new(SHIP_ARBITRATOR);
+    ship.modules = container
+        .fit
+        .modules
+        .iter()
+        .map(|module| {
+            let mut item = Item::new_module(
+                module.item_id,
+                Slot {
+                    slot_type: SlotType::High,
+                    index: Some(module.slot.index),
+                },
+                None,
+                module.state.into(),
+            );
+            item.max_state = EffectCategory::Overload;
+            item
+        })
+        .collect();
+    // A passive group member imposes the lowest limit. The second online
+    // module deliberately has a higher limit and the third has none, so both
+    // must still count toward the group's shared online restriction.
+    ship.modules[0]
+        .attributes
+        .insert(ATTR_MAX_ONLINE, Attribute::new_base(1.0));
+    ship.modules[1]
+        .attributes
+        .insert(ATTR_MAX_ONLINE, Attribute::new_base(2.0));
+
+    let issues = validate_fit(&container, &ship, &info);
+    assert_eq!(
+        conflicts(&issues),
+        vec![
+            (ValidationSlotType::High, Some(1), GROUP_COMMAND_BURST),
+            (ValidationSlotType::High, Some(2), GROUP_COMMAND_BURST),
+        ],
+        "online validation must use the passive member's lower group limit: {issues:?}"
+    );
+}
+
+#[test]
+fn test_validate_active_group_limit_remains_supported() {
+    let online = validate(repeated_modules(
+        SHIP_ARBITRATOR,
+        MODULE_ACTIVE_LIMIT,
+        ItemSlotType::Medium,
+        ItemState::Online,
+        2,
+    ));
+    assert!(
+        conflicts(&online).is_empty(),
+        "online state alone must not trigger maxGroupActive: {online:?}"
+    );
+
+    let active = validate(repeated_modules(
+        SHIP_ARBITRATOR,
+        MODULE_ACTIVE_LIMIT,
+        ItemSlotType::Medium,
+        ItemState::Active,
+        2,
+    ));
+    assert_eq!(
+        conflicts(&active),
+        expected_conflicts(ValidationSlotType::Medium, GROUP_ACTIVE_LIMIT, 2),
+        "existing maxGroupActive validation regressed: {active:?}"
+    );
+}
+
+#[test]
+fn test_validate_fax_capacitor_booster_group_limits() {
+    for state in [
+        ItemState::Passive,
+        ItemState::Online,
+        ItemState::Active,
+        ItemState::Overload,
+    ] {
+        let single = validate(repeated_modules(
+            SHIP_APOSTLE,
+            MODULE_CAPACITOR_BOOSTER,
+            ItemSlotType::Medium,
+            state,
+            1,
+        ));
+        assert!(
+            conflicts(&single).is_empty(),
+            "one {state:?} booster must be legal: {single:?}"
+        );
+
+        let fit = repeated_modules(
+            SHIP_APOSTLE,
+            MODULE_CAPACITOR_BOOSTER,
+            ItemSlotType::Medium,
+            state,
+            2,
+        );
+        let container = FitContainer::new(fit, skills(), Default::default());
+        let info = info();
+        let ship = calculate(&container, &info);
+        if state == ItemState::Active {
+            for module in &ship.modules {
+                for attribute_id in [ATTR_MAX_ONLINE, ATTR_MAX_FITTED] {
+                    let attribute = module.attributes.get(&attribute_id).unwrap();
+                    assert_eq!(
+                        attribute.value,
+                        Some(1.0),
+                        "FAX role must calculate attribute {attribute_id} to 1"
+                    );
+                }
+            }
+        }
+        let issues = validate_fit(&container, &ship, &info);
+        assert_eq!(
+            conflicts(&issues),
+            expected_conflicts(ValidationSlotType::Medium, GROUP_CAPACITOR_BOOSTER, 2),
+            "two {state:?} FAX boosters must produce one conflict per slot: {issues:?}"
+        );
+    }
+
+    let non_fax = validate(repeated_modules(
+        SHIP_RIFTER,
+        MODULE_CAPACITOR_BOOSTER,
+        ItemSlotType::Medium,
+        ItemState::Active,
+        2,
+    ));
+    assert!(
+        conflicts(&non_fax).is_empty(),
+        "the FAX role restriction must not leak to other hulls: {non_fax:?}"
     );
 }
 
