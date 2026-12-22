@@ -21,6 +21,8 @@ const ATTR_CHARGE_RATE: i32 = 56;
 const ATTR_VOLUME: i32 = 161;
 const ATTR_AMMO_CAPACITY: i32 = 38;
 const ATTR_MAX_ACTIVE: i32 = 763;
+const ATTR_MAX_ONLINE: i32 = 978;
+const ATTR_MAX_FITTED: i32 = 1544;
 const ATTR_BOOSTER_SLOT: i32 = 1087;
 const ATTR_SUBSYSTEM_TURRET: i32 = 1368;
 const ATTR_SUBSYSTEM_LAUNCHER: i32 = 1369;
@@ -232,6 +234,8 @@ const VALIDATION_RULES: &[ValidationRule] = &[
     validate_rig_sizes,
     validate_booster_slots,
     validate_charges,
+    validate_max_fitted_groups,
+    validate_max_online_groups,
     validate_max_active_groups,
     validate_ship_resources,
     validate_drone_capacity,
@@ -529,6 +533,98 @@ fn validate_charges(
     }
 }
 
+fn validate_max_fitted_groups(
+    context: &ValidationContext<'_>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    for item in context
+        .ship
+        .modules
+        .iter()
+        .filter(|item| is_fitted_module_slot(item))
+    {
+        let Some(group_id) = item_group_id(context, item) else {
+            continue;
+        };
+        *counts.entry(group_id).or_default() += 1;
+    }
+
+    for item in context
+        .ship
+        .modules
+        .iter()
+        .filter(|item| is_fitted_module_slot(item))
+    {
+        // EVE checks the candidate module's own fitting limit against every
+        // fitted member of its group, including members without this attribute.
+        let Some(limit) = group_limit(item, ATTR_MAX_FITTED) else {
+            continue;
+        };
+        let Some(group_id) = item_group_id(context, item) else {
+            continue;
+        };
+        if !counts.get(&group_id).is_some_and(|count| *count > limit) {
+            continue;
+        }
+        let Some(slot_type) = output_validation_slot_type(item) else {
+            continue;
+        };
+        push_group_conflict(issues, slot_type, item.slot.index, group_id);
+    }
+}
+
+fn validate_max_online_groups(
+    context: &ValidationContext<'_>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    let mut limits: HashMap<i32, usize> = HashMap::new();
+    for item in context
+        .ship
+        .modules
+        .iter()
+        .filter(|item| is_fitted_module_slot(item))
+    {
+        let Some(group_id) = item_group_id(context, item) else {
+            continue;
+        };
+        if is_online(item) {
+            *counts.entry(group_id).or_default() += 1;
+        }
+        // EVE includes passive fitted modules when finding the lowest online
+        // limit for the group.
+        if let Some(limit) = group_limit(item, ATTR_MAX_ONLINE) {
+            limits
+                .entry(group_id)
+                .and_modify(|current| *current = (*current).min(limit))
+                .or_insert(limit);
+        }
+    }
+
+    counts.retain(|group_id, count| {
+        limits.get(group_id).is_some_and(|limit| *count > *limit)
+    });
+
+    for item in context
+        .ship
+        .modules
+        .iter()
+        .filter(|item| is_fitted_module_slot(item) && is_online(item))
+    {
+        let Some(group_id) = item_group_id(context, item) else {
+            continue;
+        };
+        if !counts.contains_key(&group_id) {
+            continue;
+        }
+        let Some(slot_type) = output_validation_slot_type(item) else {
+            continue;
+        };
+        push_group_conflict(issues, slot_type, item.slot.index, group_id);
+    }
+}
+
 fn validate_max_active_groups(
     context: &ValidationContext<'_>,
     issues: &mut Vec<ValidationIssue>,
@@ -541,7 +637,7 @@ fn validate_max_active_groups(
         .iter()
         .filter(|item| is_primary_module_slot(item) && item.state.is_active())
     {
-        let Some(limit) = max_active_limit(item) else {
+        let Some(limit) = group_limit(item, ATTR_MAX_ACTIVE) else {
             continue;
         };
         let Some(group_id) = item_group_id(context, item) else {
@@ -564,7 +660,7 @@ fn validate_max_active_groups(
         .iter()
         .filter(|item| is_primary_module_slot(item) && item.state.is_active())
     {
-        if max_active_limit(item).is_none() {
+        if group_limit(item, ATTR_MAX_ACTIVE).is_none() {
             continue;
         }
         let Some(group_id) = item_group_id(context, item) else {
@@ -576,13 +672,7 @@ fn validate_max_active_groups(
         let Some(slot_type) = output_validation_slot_type(item) else {
             continue;
         };
-        issues.push(ValidationIssue {
-            slot_type,
-            index: item.slot.index,
-            kind: ValidationIssueKind::Error(ValidationErrorKey::ConflictItem {
-                group_id,
-            }),
-        });
+        push_group_conflict(issues, slot_type, item.slot.index, group_id);
     }
 }
 
@@ -881,6 +971,41 @@ fn is_primary_module_slot(item: &Item) -> bool {
     )
 }
 
+fn is_fitted_module_slot(item: &Item) -> bool {
+    matches!(
+        item.slot.slot_type,
+        SlotType::High
+            | SlotType::Medium
+            | SlotType::Low
+            | SlotType::Rig
+            | SlotType::SubSystem
+            | SlotType::Service
+    )
+}
+
+fn is_online(item: &Item) -> bool {
+    matches!(
+        item.state,
+        EffectCategory::Online | EffectCategory::Active | EffectCategory::Overload
+    )
+}
+
+fn push_group_conflict(
+    issues: &mut Vec<ValidationIssue>,
+    slot_type: ValidationSlotType,
+    index: Option<i32>,
+    group_id: i32,
+) {
+    let issue = ValidationIssue {
+        slot_type,
+        index,
+        kind: ValidationIssueKind::Error(ValidationErrorKey::ConflictItem { group_id }),
+    };
+    if !issues.contains(&issue) {
+        issues.push(issue);
+    }
+}
+
 fn item_group_id(context: &ValidationContext<'_>, item: &Item) -> Option<i32> {
     if matches!(item.slot.slot_type, SlotType::Fake) {
         return None;
@@ -899,8 +1024,8 @@ fn item_attribute(item: &Item, attribute_id: i32) -> Option<f64> {
         .map(|attribute| attribute.value.unwrap_or(attribute.base_value))
 }
 
-fn max_active_limit(item: &Item) -> Option<usize> {
-    item_attribute(item, ATTR_MAX_ACTIVE)
+fn group_limit(item: &Item, attribute_id: i32) -> Option<usize> {
+    item_attribute(item, attribute_id)
         .map(|value| value as usize)
         .filter(|&limit| limit > 0)
 }
